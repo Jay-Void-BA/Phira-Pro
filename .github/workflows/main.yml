@@ -23,6 +23,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Verify activation gate is absent
+        run: python3 scripts/strip_activation_gate.py --check
+
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm yasm pkg-config cmake ninja-build
 
@@ -69,9 +72,6 @@ jobs:
           PHIRA_PRO_KEYSTORE_PASSWORD: ${{ secrets.PHIRA_PRO_KEYSTORE_PASSWORD }}
           PHIRA_PRO_KEY_ALIAS: ${{ secrets.PHIRA_PRO_KEY_ALIAS }}
           PHIRA_PRO_KEY_PASSWORD: ${{ secrets.PHIRA_PRO_KEY_PASSWORD }}
-          PHIRA_PRO_LICENSE_URL: ${{ secrets.PHIRA_PRO_LICENSE_URL }}
-          PHIRA_PRO_LICENSE_PUBLIC_KEY: ${{ secrets.PHIRA_PRO_LICENSE_PUBLIC_KEY }}
-          PHIRA_PRO_LICENSE_TEST_CA: ${{ secrets.PHIRA_PRO_LICENSE_TEST_CA }}
         run: python3 scripts/build.py --platform android
 
       - name: Upload Release APK

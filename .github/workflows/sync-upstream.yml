@@ -1,0 +1,74 @@
+name: Sync upstream and strip activation gate
+
+# Merges upstream/main into main, removes the activation gate again, and starts the APK build.
+# If upstream added a new reference to the gate, the check fails and nothing is pushed.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/Phira-Pro/Phira-Pro.git
+          git fetch upstream main
+
+      - name: Check for new upstream commits
+        id: new
+        run: |
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream (keep this fork's side on conflicts)
+        if: steps.new.outputs.changed == 'true'
+        run: |
+          # Modify/delete conflicts on the removed gate files are expected and settled below.
+          git merge upstream/main -X ours --no-commit --no-ff || true
+
+      - name: Strip activation gate and verify
+        if: steps.new.outputs.changed == 'true'
+        run: |
+          python3 scripts/strip_activation_gate.py
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "Unresolved merge conflicts:"; git diff --name-only --diff-filter=U; exit 1
+          fi
+
+      - name: Commit and push
+        if: steps.new.outputs.changed == 'true'
+        run: |
+          test -f .git/MERGE_HEAD || { echo "Merge did not start"; exit 1; }
+          git add -A
+          git commit -m "Merge upstream/main and strip activation gate"
+          git push origin HEAD:main
+
+      - name: Start APK build
+        if: steps.new.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run main.yml --ref main
