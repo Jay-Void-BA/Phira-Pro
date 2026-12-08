@@ -59,10 +59,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Decode PKCS12 keystore (optional)
-        if: ${{ secrets.PHIRA_PRO_KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.PHIRA_PRO_KEYSTORE_BASE64 }}
         run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "No keystore secret; building without custom signing."
+            exit 0
+          fi
           KEYSTORE_FILE="${GITHUB_WORKSPACE}/phira-android/phirapro.keystore"
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
           echo "PHIRA_PRO_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
