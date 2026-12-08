@@ -10,7 +10,7 @@ import java.security.MessageDigest;
 
 final class ApkSignatureVerifier {
     private static final String OFFICIAL_CERT_SHA256 =
-            "3a513ba2bf0f73e642043fcabfc5529d60718f66ae60fd31f8b4d37d72d65bd2";
+            "89f065d5d9f24a055f2a944f0f5aa230c2fbb864fc3a317c16b883dd7dd6d25a";
 
     private ApkSignatureVerifier() {}
 
