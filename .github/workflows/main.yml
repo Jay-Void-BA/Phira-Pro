@@ -50,7 +50,9 @@ jobs:
           rustup default nightly-2026-01-01
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
