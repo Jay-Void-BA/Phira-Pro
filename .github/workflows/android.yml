@@ -104,6 +104,19 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
           ls -l "$RUNNER_TEMP/keystore.jks"
 
+      # 启动时的 APK 签名校验只接受一个证书指纹。把源码里的指纹对齐到本次实际签名用的
+      # keystore：密钥轮换、或上游合并带回别的指纹时都不用手改。密码只经环境变量传给
+      # keytool，不出现在命令行和日志里。
+      - name: Sync APK signature fingerprint
+        env:
+          PHIRA_PRO_KEYSTORE_PASSWORD: ${{ secrets.PHIRA_PRO_KEYSTORE_PASSWORD }}
+          PHIRA_PRO_KEY_ALIAS: ${{ secrets.PHIRA_PRO_KEY_ALIAS }}
+        run: |
+          python3 scripts/sync_apk_signature.py \
+            --keystore "$RUNNER_TEMP/keystore.jks" \
+            --alias "$PHIRA_PRO_KEY_ALIAS" \
+            --storepass-env PHIRA_PRO_KEYSTORE_PASSWORD
+
       # 一条命令完成：cargo-ndk 编 libphira.so（Gradle 里的 cargoNdkBuild 任务）
       # → 复用仓库 assets → 打包并用 Secret 注入的密钥签名。
       - name: Build release APK
@@ -115,7 +128,8 @@ jobs:
           PHIRA_PRO_KEY_PASSWORD: ${{ secrets.PHIRA_PRO_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon
 
-      # 确认签名真的生效：若密钥缺失，Gradle 会产出未签名 APK，这一步让它显式失败
+      # 确认签名真的生效：若密钥缺失，Gradle 会产出未签名 APK，这一步让它显式失败；
+      # 再读出 APK 实际签名证书的指纹，确认就是编译进源码的那一个。
       - name: Verify APK signature
         working-directory: phira-android
         run: |
@@ -123,6 +137,8 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           "$SDK/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+          python3 ../scripts/sync_apk_signature.py --apk "$APK" --apksigner "$SDK/build-tools/35.0.0/apksigner" \
+            --java app/src/main/java/org/flos/phirapro/ApkSignatureVerifier.java
 
       - name: Name release APK
         run: |

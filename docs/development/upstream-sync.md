@@ -18,4 +18,13 @@
 
 ## 保留项
 
-`ApkSignatureVerifier`（Android 签名校验）有意保留，签名证书 SHA-256 已换成自己的。同步时冲突以本分支为准，不会被上游覆盖。
+`ApkSignatureVerifier`（Android 签名校验）有意保留：APK 的签名证书指纹不匹配时应用在启动时退出。它原本需要手工把指纹写进源码，密钥轮换或上游合并带回别的指纹时会产出一启动就退出的 APK，现在改由 CI 同步。
+
+`scripts/sync_apk_signature.py` 从 CI 实际签名用的 keystore 读出证书指纹，写进 `phira-android/app/src/main/java/org/flos/phirapro/ApkSignatureVerifier.java`：
+
+- `Build Android APK`（`main.yml`）和 `Android APK`（`android.yml`，由发布流程调用）在构建前同步一次。
+- 构建完成后用 `apksigner verify --print-certs` 读出 APK 实际签名证书的指纹，确认与源码里的常量一致，不一致就构建失败。
+- keystore 密码只经环境变量传给 `keytool`，不会出现在命令行或日志里。
+- 两个工作流都要求四项 `PHIRA_PRO_*` 签名 Secret 齐全；缺任何一项直接失败，不再产出未签名 APK。
+
+同步上游时不需要再手工处理这个文件。

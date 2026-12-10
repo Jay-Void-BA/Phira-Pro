@@ -35,14 +35,19 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK and NDK 27.2.12479018
-        uses: android-actions/setup-android@v3
-
+      # runner 预装了 Android SDK / cmdline-tools。android-actions/setup-android@v3 会去安装
+      # 已下架的 `tools` 包（"Failed to find package 'tools'"），所以这里直接用 sdkmanager
+      # 补齐需要的 platform / build-tools / NDK。
       - name: Install Android SDK components
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then SDKMGR="$(command -v sdkmanager)"; fi
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain (nightly-2026-01-01)
         run: |
@@ -60,17 +65,36 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode PKCS12 keystore (optional)
+      # 签名密钥来自仓库 Secret（PHIRA_PRO_*）。解码到 runner 临时目录（工作区之外，
+      # 随 runner 销毁），Gradle 通过环境变量读取，密钥不会落进仓库或构建产物。
+      # 四项缺一即失败：未签名的 APK 会在启动时被签名校验终止，产出它没有意义。
+      - name: Restore signing keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.PHIRA_PRO_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.PHIRA_PRO_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PHIRA_PRO_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PHIRA_PRO_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "No keystore secret; building without custom signing."
-            exit 0
+          set -e
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "缺少 Android 签名 Secret；需要配置四项 PHIRA_PRO_* 签名参数"; exit 1
           fi
-          KEYSTORE_FILE="${GITHUB_WORKSPACE}/phira-android/phirapro.keystore"
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-          echo "PHIRA_PRO_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+          ls -l "$RUNNER_TEMP/keystore.jks"
+          echo "PHIRA_PRO_KEYSTORE_PATH=$RUNNER_TEMP/keystore.jks" >> "$GITHUB_ENV"
+
+      # 启动时的 APK 签名校验只接受一个证书指纹。把源码里的指纹对齐到本次实际签名用的
+      # keystore：密钥轮换、或上游合并带回别的指纹时都不用手改。密码只经环境变量传给
+      # keytool，不出现在命令行和日志里。
+      - name: Sync APK signature fingerprint
+        env:
+          PHIRA_PRO_KEYSTORE_PASSWORD: ${{ secrets.PHIRA_PRO_KEYSTORE_PASSWORD }}
+          PHIRA_PRO_KEY_ALIAS: ${{ secrets.PHIRA_PRO_KEY_ALIAS }}
+        run: |
+          python3 scripts/sync_apk_signature.py \
+            --keystore "$PHIRA_PRO_KEYSTORE_PATH" \
+            --alias "$PHIRA_PRO_KEY_ALIAS" \
+            --storepass-env PHIRA_PRO_KEYSTORE_PASSWORD
 
       - name: Build Android Release APK
         env:
@@ -78,6 +102,14 @@ jobs:
           PHIRA_PRO_KEY_ALIAS: ${{ secrets.PHIRA_PRO_KEY_ALIAS }}
           PHIRA_PRO_KEY_PASSWORD: ${{ secrets.PHIRA_PRO_KEY_PASSWORD }}
         run: python3 scripts/build.py --platform android
+
+      # 产物级检查：读出 APK 实际签名证书的指纹，确认就是编译进源码的那一个。
+      - name: Verify APK signature fingerprint
+        run: |
+          set -euo pipefail
+          APK=$(ls phira-android/app/build/outputs/apk/release/app-release*.apk | head -n 1)
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          python3 scripts/sync_apk_signature.py --apk "$APK" --apksigner "$SDK/build-tools/35.0.0/apksigner"
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
