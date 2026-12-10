@@ -35,6 +35,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE_TAG: ${{ inputs.tag }}
         run: python scripts/ios_prerelease.py prepare --tag "$PRERELEASE_TAG"
+      # 在昂贵的 macOS 构建之前先做一次源码检查；产物级检查在 ios.yml 打包后执行。
+      - name: Verify activation gate is absent
+        run: python scripts/strip_activation_gate.py --check
 
   ios:
     needs: prepare

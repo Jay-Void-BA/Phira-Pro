@@ -50,6 +50,10 @@ jobs:
           python scripts/version.py check
           python -m unittest discover -s scripts/tests -v
 
+      # 本 fork 移除了上游的启动激活门禁；源码检查在编译前，产物检查在打包后。
+      - name: Verify activation gate is absent
+        run: python scripts/strip_activation_gate.py --check
+
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -110,6 +114,16 @@ jobs:
 
       - name: Build and package
         run: python scripts/build.py --platform ${{ matrix.platform }} --package --output dist/${{ matrix.platform }}
+
+      # 产物级检查：确认打好的 ZIP 里 phira-main 可执行文件没有激活门禁留下的字符串。
+      - name: Verify activation gate is absent from the package
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for package in dist/${{ matrix.platform }}/*.zip; do
+            python scripts/strip_activation_gate.py --artifact "$package"
+          done
 
       - name: Upload package
         uses: actions/upload-artifact@v7.0.1

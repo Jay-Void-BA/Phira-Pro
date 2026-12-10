@@ -30,6 +30,11 @@ jobs:
       - name: Verify versions
         run: python scripts/version.py check
 
+      # 本 fork 移除了上游的启动激活门禁。iOS 没有独立的校验代码，门禁都在共享的 Rust 库里，
+      # 所以源码级检查在编译前做一次；产物级检查在打包后做。
+      - name: Verify activation gate is absent
+        run: python scripts/strip_activation_gate.py --check
+
       - name: Select Xcode
         run: |
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
@@ -98,6 +103,9 @@ jobs:
           cp -R "$APP" out/Payload/
           (cd out && zip -qry "PhiraPro-v${VERSION}-ios-arm64-unsigned.ipa" Payload)
           python scripts/package_licenses.py "out/PhiraPro-v${VERSION}-ios-arm64-unsigned.ipa"
+
+          # 产物级检查：确认编译进 IPA 的二进制里没有激活门禁留下的字符串。
+          python scripts/strip_activation_gate.py --artifact "out/PhiraPro-v${VERSION}-ios-arm64-unsigned.ipa"
 
           ls -lh "out/PhiraPro-v${VERSION}-ios-arm64-unsigned.ipa"
 

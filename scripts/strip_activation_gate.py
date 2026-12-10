@@ -9,12 +9,20 @@ This fork removed it. After merging upstream, run:
 
 Removal is idempotent. Verification fails (exit 1) and lists every line that still
 refers to the gate, so a new upstream hook is caught before it reaches a build.
+
+A built artifact can be scanned too, which catches a gate that reached the binary
+through a path the source scan does not model:
+
+    python3 scripts/strip_activation_gate.py --artifact app-release.apk
+    python3 scripts/strip_activation_gate.py --artifact phira-main
 """
 
+import io
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,14 +35,48 @@ GATE_PATHS = [
 ]
 GATE_GLOBS = ["phira/locales/*/license.ftl"]
 
-# Anything that would re-wire the gate into the app or the build.
+# Anything that would re-wire the gate into the app or the build. Each alternative covers a
+# reintroduction form an upstream merge can plausibly use, not just the spelling upstream
+# happens to use today: `mod license` at any visibility, an aliased `use`, a `#[path]` or
+# `include!` that pulls the file in under another name, and the fluent template registration.
 FORBIDDEN = re.compile(
-    r"license::|^\s*mod license\b|PHIRA_PRO_LICENSE|LicenseDevice|licenseDeviceSeed"
-    r"|licensePlatformId|license-test-ca|tl_file!\(\"license\"\)"
+    r"license::"
+    r"|\bmod\s+license\b"
+    r"|\buse\s+(?:crate|super|self)::license\b"
+    r"|#\[path\s*=\s*\"[^\"]*license"
+    r"|include(?:_str|_bytes)?!\s*\(\s*\"[^\"]*license"
+    r"|tl_file!\s*\(\s*\"license\""
+    r"|PHIRA_PRO_LICENSE"
+    r"|\bLicenseDevice\b"
+    r"|\blicenseDeviceSeed\b|\blicensePlatformId\b"
+    r"|license-test-ca|license/production-key"
 )
-SCANNED_SUFFIXES = {".rs", ".toml", ".gradle", ".java", ".yml", ".yaml", ".py", ".sh", ".kt", ".xml", ".pro"}
+SCANNED_SUFFIXES = {
+    ".rs", ".toml", ".gradle", ".java", ".yml", ".yaml", ".py", ".sh", ".kt", ".xml", ".pro",
+    ".ftl", ".json", ".txt", ".properties", ".c", ".cc", ".cpp", ".h", ".hpp", ".kts", ".xcconfig",
+}
 SKIPPED_DIRS = {".git", "target", "build", "node_modules", "superpowers"}
+# The guard's own tests spell out every forbidden form on purpose; scanning them would make the
+# check fail on itself. Their fixtures are treated the same way, so both live under this directory.
+SKIPPED_PATHS = {"scripts/tests"}
 SELF = Path(__file__).resolve()
+
+# Literals the removed gate leaves behind in a compiled artifact. Sources are stripped and
+# obfuscated, so these are the runtime strings, URLs, file names and method names a
+# reintroduced gate would still carry into `libphira.so`, `classes.dex` or `phira-main`.
+# Ordinary licence notices ("MIT License", "Apache License 2.0") must not appear here.
+ARTIFACT_MARKERS = [
+    "pro-authorization.json",
+    "/api/v1/license",
+    "pro.phira.license",
+    "device-key-v1",
+    "license-device-v1",
+    "LicenseDevice",
+    "licenseDeviceSeed",
+    "licensePlatformId",
+    "license-test-ca.pem",
+    "license/production-key.txt",
+]
 
 
 def git(*args: str) -> None:
@@ -65,13 +107,16 @@ def find_leftovers() -> list[str]:
             continue
         if SKIPPED_DIRS & set(path.relative_to(ROOT).parts):
             continue
+        relative = path.relative_to(ROOT).as_posix()
+        if any(relative == skipped or relative.startswith(skipped + "/") for skipped in SKIPPED_PATHS):
+            continue
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except UnicodeDecodeError:
             continue
         for number, line in enumerate(lines, 1):
             if FORBIDDEN.search(line):
-                problems.append(f"{path.relative_to(ROOT).as_posix()}:{number}: {line.strip()}")
+                problems.append(f"{relative}:{number}: {line.strip()}")
     for rel in GATE_PATHS:
         if (ROOT / rel).exists():
             problems.append(f"{rel}: gate file is still present")
@@ -80,8 +125,44 @@ def find_leftovers() -> list[str]:
     return problems
 
 
-def main() -> int:
-    if "--check" not in sys.argv[1:]:
+def scan_bytes(member: str, data: bytes) -> list[str]:
+    """Return one problem line per gate marker found in `data`, tagged with `member`."""
+    return [f"{member}: artifact contains {marker!r}" for marker in ARTIFACT_MARKERS
+            if marker.encode("utf-8") in data]
+
+
+def scan_artifact(path: Path) -> list[str]:
+    """Return the gate markers left in a built artifact, which may be a ZIP container or a bare binary."""
+    if not path.is_file():
+        return [f"{path}: artifact is missing"]
+    if zipfile.is_zipfile(path):
+        problems = []
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                with archive.open(info) as handle:
+                    problems.extend(scan_bytes(f"{path.name}!{info.filename}", handle.read()))
+        return problems
+    return scan_bytes(path.name, path.read_bytes())
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if "--artifact" in arguments:
+        index = arguments.index("--artifact")
+        if index + 1 >= len(arguments):
+            print("usage: strip_activation_gate.py --artifact PATH", file=sys.stderr)
+            return 1
+        artifact = Path(arguments[index + 1])
+        problems = scan_artifact(artifact)
+        if problems:
+            print("\nActivation gate found in the built artifact:", file=sys.stderr)
+            print("\n".join(problems), file=sys.stderr)
+            return 1
+        print(f"activation gate: absent from {artifact}")
+        return 0
+    if "--check" not in arguments:
         remove_gate_files()
     problems = find_leftovers()
     if problems:

@@ -103,13 +103,15 @@ jobs:
           PHIRA_PRO_KEY_PASSWORD: ${{ secrets.PHIRA_PRO_KEY_PASSWORD }}
         run: python3 scripts/build.py --platform android
 
-      # 产物级检查：读出 APK 实际签名证书的指纹，确认就是编译进源码的那一个。
+      # 产物级检查：除了确认签名指纹，再确认编译进 APK 的原生库和 dex 里没有激活门禁
+      # 留下的字符串（源码扫描看不出的引入路径，这里能兜住）。
       - name: Verify APK signature fingerprint
         run: |
           set -euo pipefail
           APK=$(ls phira-android/app/build/outputs/apk/release/app-release*.apk | head -n 1)
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           python3 scripts/sync_apk_signature.py --apk "$APK" --apksigner "$SDK/build-tools/35.0.0/apksigner"
+          python3 scripts/strip_activation_gate.py --artifact "$APK"
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
