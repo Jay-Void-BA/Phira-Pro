@@ -112,6 +112,7 @@ tasks.register('ffmpegNdkBuild') {
     def outFile = file("${ffmpegJniLibs}/${abi}/libffmpeg.so")
     // 脚本自身与版本号变化时重新编译；源码下载与中间产物缓存在 target/android-ffmpeg
     inputs.file("${repoRoot}/scripts/build-android-ffmpeg.sh")
+    inputs.file("${repoRoot}/prpr-avc/ffmpeg-version")
     inputs.property('ndkDir', ndkDir)
     outputs.file(outFile)
 
