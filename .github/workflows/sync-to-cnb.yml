@@ -1,0 +1,91 @@
+name: Sync to CNB
+
+# 把 GitHub 上的所有分支与 Tags 镜像到 CNB（https://cnb.cool/sladjkhfjklashfas/Phira-Pro）。
+#
+# 说明：
+#   * 只同步 Git 分支与 Tags，不同步 Release 资产，不调用 CNB/GitHub 的写 API。
+#   * 每次推送都严格带 `-o ci.skip`，CNB 侧不会因镜像推送而触发流水线
+#     （CNB 的自动构建只允许 api_trigger_*/web_trigger_*，见 .cnb.yml）。
+#   * Token 通过临时 GIT_ASKPASS 脚本从环境变量读取，脚本 700 权限并在退出时清理。
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-cnb
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror branches and tags to CNB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push branches and tags to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REMOTE: https://cnb.cool/sladjkhfjklashfas/Phira-Pro.git
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::notice title=CNB sync skipped::未配置 secrets.CNB_TOKEN，跳过镜像同步。"
+            echo "配置方法：GitHub 仓库 Settings → Secrets and variables → Actions → New repository secret，"
+            echo "名称为 CNB_TOKEN，值为 CNB 访问令牌（至少需要仓库写权限，供 git push 使用）。"
+            exit 0
+          fi
+
+          # 临时 askpass：文件里只有脚本，Token 从环境变量读取，不落到磁盘。
+          askpass="$(mktemp "${RUNNER_TEMP:-/tmp}/cnb-askpass.XXXXXX")"
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          {
+            printf '%s\n' '#!/bin/sh'
+            printf '%s\n' 'case "$1" in'
+            printf '%s\n' '  *Username*) printf "%s\n" "cnb" ;;'
+            printf '%s\n' '  *Password*) printf "%s\n" "$CNB_TOKEN" ;;'
+            printf '%s\n' 'esac'
+          } >"$askpass"
+          chmod 700 "$askpass"
+          export GIT_ASKPASS="$askpass"
+          export GIT_TERMINAL_PROMPT=0
+
+          git remote remove cnb 2>/dev/null || true
+          git remote add cnb "$CNB_REMOTE"
+
+          # 只推送 refs/heads/* 与 refs/tags/*；不触碰 Release、notes 等其他 ref。
+          # checkout 的 fetch-depth: 0 已把全部远端分支放入 refs/remotes/origin/*。
+          refspecs=()
+          while IFS= read -r branch; do
+            [ -n "$branch" ] || continue
+            refspecs+=("refs/remotes/origin/${branch}:refs/heads/${branch}")
+          done < <(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin | grep -v '^HEAD$')
+
+          if [ "${#refspecs[@]}" -gt 0 ]; then
+            # CNB 是只读镜像：允许强推覆盖历史；-o ci.skip 是硬性要求，
+            # 镜像推送绝不能在 CNB 触发流水线。
+            git push --force -o ci.skip cnb "${refspecs[@]}"
+          else
+            echo "没有可同步的分支"
+          fi
+
+          if [ -n "$(git for-each-ref --count=1 --format='%(refname)' refs/tags)" ]; then
+            git push --force -o ci.skip cnb 'refs/tags/*:refs/tags/*'
+          else
+            echo "没有可同步的 Tags"
+          fi
+
+          echo "CNB 镜像同步完成"

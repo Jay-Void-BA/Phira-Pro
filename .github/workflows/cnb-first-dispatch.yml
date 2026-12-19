@@ -1,0 +1,284 @@
+name: CNB-first Dispatch (Linux)
+
+# 本工作流只负责 Linux 目标的“CNB 优先 + 三级配额自动降级”调度：
+#   1. Tier 1：CNB 1600h 开发池（api_trigger_build_devpool*，services: [vscode]）
+#   2. Tier 2：CNB 160h 构建池（api_trigger_build_cipool*，无 services: [vscode]）
+#   3. Tier 3：GitHub Actions 兜底（门控关闭 / 双池不足 / CNB API 不可达时）
+#
+# 明确保留在 GitHub Actions 原生执行（绝不强塞给 Linux CNB 容器）：
+#   * Windows Desktop —— 依赖 MSVC / Windows SDK，见 .github/workflows/desktop.yml
+#   * macOS Desktop   —— 依赖 Apple Clang / macOS SDK，见 .github/workflows/desktop.yml
+#   * iOS Unsigned IPA —— 依赖 Xcode / iphoneos SDK / PlistBuddy，见 .github/workflows/ios.yml
+#   * Release 资产汇总 —— 见 .github/workflows/release.yml
+#
+# 仅使用 workflow_dispatch，避免与 main.yml 的 push 构建双跑。
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '要执行的 Linux 目标'
+        required: true
+        type: choice
+        default: regression-arm64
+        options:
+          - regression-arm64
+          - linux-desktop-x86
+          - android-apk-x86
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnb-first-dispatch-${{ github.event.inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  cnb-dispatch:
+    name: CNB dispatch (${{ inputs.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    outputs:
+      executed_on: ${{ steps.dispatch.outputs.executed_on }}
+      cnb_sn: ${{ steps.dispatch.outputs.cnb_sn }}
+      cnb_status: ${{ steps.dispatch.outputs.cnb_status }}
+      fallback_reason: ${{ steps.dispatch.outputs.fallback_reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Map target to CNB events
+        id: events
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          # expected_stages 与 .cnb.yml 保持一致：stage-build-and-verify + stage-workspace-hygiene = 2。
+          case "$TARGET" in
+            regression-arm64)
+              echo "devpool_event=api_trigger_build_devpool" >> "$GITHUB_OUTPUT"
+              echo "cipool_event=api_trigger_build_cipool" >> "$GITHUB_OUTPUT"
+              echo "expected_stages=2" >> "$GITHUB_OUTPUT"
+              ;;
+            linux-desktop-x86)
+              echo "devpool_event=api_trigger_build_devpool_desktop_x86" >> "$GITHUB_OUTPUT"
+              echo "cipool_event=api_trigger_build_cipool_desktop_x86" >> "$GITHUB_OUTPUT"
+              echo "expected_stages=2" >> "$GITHUB_OUTPUT"
+              ;;
+            android-apk-x86)
+              echo "devpool_event=api_trigger_build_devpool_android_x86" >> "$GITHUB_OUTPUT"
+              echo "cipool_event=api_trigger_build_cipool_android_x86" >> "$GITHUB_OUTPUT"
+              echo "expected_stages=2" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "未知 target：$TARGET" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Dispatch with tiered fallback
+        id: dispatch
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_TRIGGER_ENABLED: ${{ vars.CNB_TRIGGER_ENABLED || 'false' }}
+          CNB_DEVPOOL_EVENT: ${{ steps.events.outputs.devpool_event }}
+          CNB_CIPOOL_EVENT: ${{ steps.events.outputs.cipool_event }}
+          CNB_TARGET_BRANCH: ${{ github.ref_name }}
+          CNB_TARGET_SHA: ${{ github.sha }}
+          CNB_EXPECTED_STAGES: ${{ steps.events.outputs.expected_stages }}
+        run: bash .github/scripts/cnb-dispatch.sh
+
+  # ---------------------------------------------------------------------------
+  # Tier 3 兜底：三个 job 严格互斥，只在对应 target 且 CNB 回退时执行。
+  # ---------------------------------------------------------------------------
+
+  fallback-regression-arm64:
+    name: Fallback regression (GitHub Actions)
+    needs: cnb-dispatch
+    if: ${{ inputs.target == 'regression-arm64' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
+            openjdk-21-jdk-headless
+
+      - name: Verify versions, Python suite and Android policies
+        run: |
+          python3 scripts/version.py check
+          python3 -m unittest discover -s scripts/tests -v
+          python3 scripts/strip_activation_gate.py --check
+          python3 scripts/verify_android_multitouch.py
+          python3 scripts/verify_android_refresh_rate.py
+
+      - name: Set up Rust (nightly-2026-01-01 from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Run core library regressions
+        run: |
+          cargo test --locked -p prpr --no-default-features --lib
+          cargo test --locked -p phira --no-default-features --lib
+
+  fallback-linux-desktop-x86:
+    name: Fallback Linux desktop (GitHub Actions)
+    needs: cnb-dispatch
+    if: ${{ inputs.target == 'linux-desktop-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+
+      - name: Set up Rust (nightly-2026-01-01 from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Build and package Linux desktop
+        run: python3 scripts/build.py --platform linux --package --output dist/linux
+
+      - name: Verify activation gate is absent from the package
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(dist/linux/*.zip)
+          if [ "${#packages[@]}" -eq 0 ]; then
+            echo "未生成桌面 ZIP" >&2
+            exit 1
+          fi
+          for package in "${packages[@]}"; do
+            python3 scripts/strip_activation_gate.py --artifact "$package"
+          done
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PhiraPro-linux-x86_64-cnb-fallback
+          path: dist/linux/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  fallback-android-apk-x86:
+    name: Fallback Android APK (GitHub Actions)
+    needs: cnb-dispatch
+    if: ${{ inputs.target == 'android-apk-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config nasm yasm
+
+      # 与 android.yml 一致：GitHub 的 ubuntu runner 预装 Android SDK / cmdline-tools，
+      # 这里只用 sdkmanager 补齐 platform / build-tools / NDK。
+      - name: Install Android SDK components
+        run: |
+          set -eu
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then SDKMGR="$(command -v sdkmanager)"; fi
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.2.12479018"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Set up Rust (nightly-2026-01-01)
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Verify versions, activation gate and Android policies
+        run: |
+          python3 scripts/version.py check
+          python3 scripts/strip_activation_gate.py --check
+          python3 scripts/verify_android_multitouch.py
+          python3 scripts/verify_android_refresh_rate.py
+
+      - name: Build signed release APK
+        env:
+          CARGO_NDK_PLATFORM: '26'
+          PHIRA_PRO_KEYSTORE_BASE64: ${{ secrets.PHIRA_PRO_KEYSTORE_BASE64 }}
+          PHIRA_PRO_KEYSTORE_PASSWORD: ${{ secrets.PHIRA_PRO_KEYSTORE_PASSWORD }}
+          PHIRA_PRO_KEY_ALIAS: ${{ secrets.PHIRA_PRO_KEY_ALIAS }}
+          PHIRA_PRO_KEY_PASSWORD: ${{ secrets.PHIRA_PRO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x phira-android/gradlew
+          if [ -z "${PHIRA_PRO_KEYSTORE_BASE64:-}" ] || [ -z "${PHIRA_PRO_KEYSTORE_PASSWORD:-}" ] || [ -z "${PHIRA_PRO_KEY_ALIAS:-}" ] || [ -z "${PHIRA_PRO_KEY_PASSWORD:-}" ]; then
+            echo "::notice title=Android signing secret missing::未配置四项 PHIRA_PRO_* 签名 Secret，改为执行 cargo ndk 原生库编译验证。"
+            cargo ndk -t arm64-v8a build --release --locked -p phira
+            exit 0
+          fi
+
+          KEYSTORE="$RUNNER_TEMP/keystore.jks"
+          trap 'shred -u "$KEYSTORE" 2>/dev/null || rm -f "$KEYSTORE"' EXIT
+          printf '%s' "$PHIRA_PRO_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          export PHIRA_PRO_KEYSTORE_PATH="$KEYSTORE"
+          python3 scripts/sync_apk_signature.py --keystore "$KEYSTORE" --alias "$PHIRA_PRO_KEY_ALIAS" --storepass-env PHIRA_PRO_KEYSTORE_PASSWORD
+          python3 scripts/build.py --platform android
+
+          APK="$(ls phira-android/app/build/outputs/apk/release/app-release*.apk | head -n 1)"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          "$SDK/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+          python3 scripts/sync_apk_signature.py --apk "$APK" --apksigner "$SDK/build-tools/35.0.0/apksigner"
+          python3 scripts/strip_activation_gate.py --artifact "$APK"
+          mkdir -p dist/android
+          cp "$APK" "dist/android/PhiraPro-${GITHUB_RUN_NUMBER}-android-arm64-v8a.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PhiraPro-android-apk-cnb-fallback
+          path: dist/android/*.apk
+          compression-level: 0
+          if-no-files-found: ignore

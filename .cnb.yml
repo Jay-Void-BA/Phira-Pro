@@ -1,0 +1,827 @@
+# CNB 云原生构建配置（CNB 优先 + 三级配额自动降级双轨 CI/CD）
+#
+# 门控：本文件顶层只有 "**"，其下只允许 api_trigger_* 与 web_trigger_* 事件；
+# 绝不配置任何自动触发事件键（本文件只暴露 API / 页面手动触发入口）。
+# 所有业务 stage 均以 stage- 开头，基础镜像统一为 ubuntu:24.04（不使用任何第三方镜像源）。
+#
+# 资源与配额：
+#   * api_trigger_build_devpool*   —— ARM64 16 核 / 32GiB + services: [vscode]，
+#     消耗 1600h 开发池；调度器会在业务 stage-* 全部结束后立即 stop/delete 工作区，
+#     避免 vscode 默认 10 分钟保活造成的空闲核时浪费。
+#   * api_trigger_build_cipool*    —— ARM64 16 核 / 32GiB，无 services: [vscode]，
+#     消耗 160h 构建池，轮询到终态即可。
+#   * web_trigger_build*           —— 页面手动触发，与 cipool 相同的无 vscode 形态。
+#
+# 任务隔离说明：CNB 各任务之间只共享 /workspace（和显式声明的 docker.volumes），
+# 所以每个 Pipeline 的安装、编译、检查全部集中在 stage-build-and-verify 内完成，
+# 不依赖跨 stage 的 apt/rustup 状态；stage-workspace-hygiene 是最后一个业务 stage，
+# 负责把 /workspace 恢复为 100% 干净。
+#
+# 防 git-backup 膨胀：CARGO_HOME / RUSTUP_HOME / CARGO_TARGET_DIR / PRPR_AVC_LIBS /
+# GRADLE_USER_HOME / ANDROID_SDK_ROOT / ANDROID_HOME / TMPDIR 全部指向 /tmp/build；
+# 工作区内的临时生成物由最后的 stage-workspace-hygiene 统一清理（git checkout + git clean）。
+"**":
+
+  # 1600h 开发池：Linux 核心回归单测与校验套件（ARM64 优先，16 核）
+
+  api_trigger_build_devpool:
+    - name: linux-regression-arm64-devpool
+      runner:
+        cpus: 16
+        tags: cnb:arch:arm64:v8
+      services:
+        - vscode
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
+              openjdk-21-jdk-headless
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            python3 scripts/version.py check
+            python3 -m unittest discover -s scripts/tests -v
+            python3 scripts/strip_activation_gate.py --check
+            python3 scripts/verify_android_multitouch.py
+            python3 scripts/verify_android_refresh_rate.py
+            cargo test --locked -p prpr --no-default-features --lib
+            cargo test --locked -p phira --no-default-features --lib
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+
+  # 160h 构建池：与 devpool 相同的回归套件，无 services: [vscode]
+
+  api_trigger_build_cipool:
+    - name: linux-regression-arm64-cipool
+      runner:
+        cpus: 16
+        tags: cnb:arch:arm64:v8
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
+              openjdk-21-jdk-headless
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            python3 scripts/version.py check
+            python3 -m unittest discover -s scripts/tests -v
+            python3 scripts/strip_activation_gate.py --check
+            python3 scripts/verify_android_multitouch.py
+            python3 scripts/verify_android_refresh_rate.py
+            cargo test --locked -p prpr --no-default-features --lib
+            cargo test --locked -p phira --no-default-features --lib
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+
+  # x86_64 显式降级：prpr-avc/build.rs 会从 TeamFlos/prpr-avc-ffmpeg 的
+  # 20260730_v0 Release 下载 ${TARGET}.tar.gz；实测该 Release 的 Linux GNU
+  # 目标资产只有 x86_64-unknown-linux-gnu.tar.gz / x86_64-unknown-linux-musl.tar.gz，
+  # 没有 aarch64-unknown-linux-gnu.tar.gz，因此 Linux Desktop 必须使用 amd64 节点。
+
+  api_trigger_build_devpool_desktop_x86:
+    - name: linux-desktop-x86-devpool
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      services:
+        - vscode
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            python3 scripts/build.py --platform linux --package --output /tmp/build/dist/linux
+            found=0
+            for package in /tmp/build/dist/linux/*.zip; do
+              if [ ! -f "$package" ]; then continue; fi
+              found=1
+              python3 scripts/strip_activation_gate.py --artifact "$package"
+            done
+            if [ "$found" -ne 1 ]; then
+              echo "未找到 Linux Desktop ZIP 产物" >&2
+              exit 1
+            fi
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+
+  # x86_64 显式降级：prpr-avc/build.rs 会从 TeamFlos/prpr-avc-ffmpeg 的
+  # 20260730_v0 Release 下载 ${TARGET}.tar.gz；实测该 Release 的 Linux GNU
+  # 目标资产只有 x86_64-unknown-linux-gnu.tar.gz / x86_64-unknown-linux-musl.tar.gz，
+  # 没有 aarch64-unknown-linux-gnu.tar.gz，因此 Linux Desktop 必须使用 amd64 节点。
+
+  api_trigger_build_cipool_desktop_x86:
+    - name: linux-desktop-x86-cipool
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            python3 scripts/build.py --platform linux --package --output /tmp/build/dist/linux
+            found=0
+            for package in /tmp/build/dist/linux/*.zip; do
+              if [ ! -f "$package" ]; then continue; fi
+              found=1
+              python3 scripts/strip_activation_gate.py --artifact "$package"
+            done
+            if [ "$found" -ne 1 ]; then
+              echo "未找到 Linux Desktop ZIP 产物" >&2
+              exit 1
+            fi
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+
+  # x86_64 显式降级：Android NDK 27.2.12479018 与 Android build-tools;35.0.0
+  # 的 Linux 预编译包官方只发布 linux-x86_64 工具链（NDK 为 android-ndk-r27c-linux.zip，
+  # build-tools 为 build-tools_r35_linux.zip，均仅含 x86_64），没有官方 linux-aarch64 NDK，
+  # 因此 Android 构建必须使用 amd64 节点。
+
+  api_trigger_build_devpool_android_x86:
+    - name: android-apk-x86-devpool
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      services:
+        - vscode
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+        ANDROID_NDK_HOME: /tmp/build/android-sdk/ndk/27.2.12479018
+        PHIRA_FFMPEG_BUILD_DIR: /tmp/build/android-ffmpeg
+        CARGO_NDK_PLATFORM: "26"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              nasm yasm unzip zip bzip2 xz-utils openjdk-21-jdk-headless
+            SDK_ROOT="${ANDROID_SDK_ROOT:-/tmp/build/android-sdk}"
+            CMDLINE_DIR=/tmp/build/android-cmdline-tools
+            rm -rf "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
+            mkdir -p "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
+            curl -fsSL --retry 3 -o /tmp/build/android-cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+            unzip -q /tmp/build/android-cmdline-tools.zip -d "$CMDLINE_DIR"
+            mv "$CMDLINE_DIR/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+              "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.2.12479018"
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            rustup target add aarch64-linux-android
+            cargo install cargo-ndk --locked
+            python3 scripts/version.py check
+            python3 scripts/strip_activation_gate.py --check
+            python3 scripts/verify_android_multitouch.py
+            python3 scripts/verify_android_refresh_rate.py
+            chmod +x phira-android/gradlew
+            # Gradle 的 cargoNdkBuild 任务固定从 ${repoRoot}/target/<triple>/release 复制
+            # libphira.so；用指向 /tmp/build/target 的符号链接同时满足两点：
+            # CARGO_TARGET_DIR 仍在工作区外（防 git-backup 膨胀），Gradle 也能找到 cargo 产物。
+            mkdir -p /tmp/build/target
+            rm -rf target
+            ln -s /tmp/build/target target
+            # 四个 PHIRA_PRO_* 签名参数需在 CNB 侧配置（密钥仓库 imports 或仓库环境变量）后注入；
+            # 未配置时下面的分支只做 cargo ndk 原生库编译验证，绝不读取工作区里的密钥文件。
+            KEYSTORE=/tmp/build/keystore.jks
+            cleanup_keystore() {
+              if [ -f "$KEYSTORE" ]; then
+                shred -u "$KEYSTORE" 2>/dev/null || rm -f "$KEYSTORE"
+              fi
+            }
+            trap cleanup_keystore EXIT
+            if [ -n "${PHIRA_PRO_KEYSTORE_BASE64:-}" ] && [ -n "${PHIRA_PRO_KEYSTORE_PASSWORD:-}" ]    && [ -n "${PHIRA_PRO_KEY_ALIAS:-}" ] && [ -n "${PHIRA_PRO_KEY_PASSWORD:-}" ]; then
+              echo "检测到完整的 PHIRA_PRO_* 签名 Secret，构建并验签签名 Release APK"
+              rm -f "$KEYSTORE"
+              printf '%s' "$PHIRA_PRO_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+              export PHIRA_PRO_KEYSTORE_PATH="$KEYSTORE"
+              python3 scripts/sync_apk_signature.py --keystore "$KEYSTORE"     --alias "$PHIRA_PRO_KEY_ALIAS" --storepass-env PHIRA_PRO_KEYSTORE_PASSWORD
+              python3 scripts/build.py --platform android
+              APK="$(ls phira-android/app/build/outputs/apk/release/app-release*.apk | head -n 1)"
+              "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+              python3 scripts/sync_apk_signature.py --apk "$APK"     --apksigner "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
+              python3 scripts/strip_activation_gate.py --artifact "$APK"
+              mkdir -p /tmp/build/dist/android
+              cp "$APK" /tmp/build/dist/android/
+              echo "签名 APK 已生成：$APK"
+            else
+              echo "警告：未配置完整的 PHIRA_PRO_KEYSTORE_BASE64 / PHIRA_PRO_KEYSTORE_PASSWORD / PHIRA_PRO_KEY_ALIAS / PHIRA_PRO_KEY_PASSWORD 签名 Secret。"
+              echo "警告：跳过签名 Release APK，仅执行 cargo ndk 原生库编译验证（本次不产出 APK）。"
+              cargo ndk -t arm64-v8a build --release --locked -p phira
+            fi
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+
+  # x86_64 显式降级：Android NDK 27.2.12479018 与 Android build-tools;35.0.0
+  # 的 Linux 预编译包官方只发布 linux-x86_64 工具链（NDK 为 android-ndk-r27c-linux.zip，
+  # build-tools 为 build-tools_r35_linux.zip，均仅含 x86_64），没有官方 linux-aarch64 NDK，
+  # 因此 Android 构建必须使用 amd64 节点。
+
+  api_trigger_build_cipool_android_x86:
+    - name: android-apk-x86-cipool
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+        ANDROID_NDK_HOME: /tmp/build/android-sdk/ndk/27.2.12479018
+        PHIRA_FFMPEG_BUILD_DIR: /tmp/build/android-ffmpeg
+        CARGO_NDK_PLATFORM: "26"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              nasm yasm unzip zip bzip2 xz-utils openjdk-21-jdk-headless
+            SDK_ROOT="${ANDROID_SDK_ROOT:-/tmp/build/android-sdk}"
+            CMDLINE_DIR=/tmp/build/android-cmdline-tools
+            rm -rf "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
+            mkdir -p "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
+            curl -fsSL --retry 3 -o /tmp/build/android-cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+            unzip -q /tmp/build/android-cmdline-tools.zip -d "$CMDLINE_DIR"
+            mv "$CMDLINE_DIR/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+              "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.2.12479018"
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            rustup target add aarch64-linux-android
+            cargo install cargo-ndk --locked
+            python3 scripts/version.py check
+            python3 scripts/strip_activation_gate.py --check
+            python3 scripts/verify_android_multitouch.py
+            python3 scripts/verify_android_refresh_rate.py
+            chmod +x phira-android/gradlew
+            # Gradle 的 cargoNdkBuild 任务固定从 ${repoRoot}/target/<triple>/release 复制
+            # libphira.so；用指向 /tmp/build/target 的符号链接同时满足两点：
+            # CARGO_TARGET_DIR 仍在工作区外（防 git-backup 膨胀），Gradle 也能找到 cargo 产物。
+            mkdir -p /tmp/build/target
+            rm -rf target
+            ln -s /tmp/build/target target
+            # 四个 PHIRA_PRO_* 签名参数需在 CNB 侧配置（密钥仓库 imports 或仓库环境变量）后注入；
+            # 未配置时下面的分支只做 cargo ndk 原生库编译验证，绝不读取工作区里的密钥文件。
+            KEYSTORE=/tmp/build/keystore.jks
+            cleanup_keystore() {
+              if [ -f "$KEYSTORE" ]; then
+                shred -u "$KEYSTORE" 2>/dev/null || rm -f "$KEYSTORE"
+              fi
+            }
+            trap cleanup_keystore EXIT
+            if [ -n "${PHIRA_PRO_KEYSTORE_BASE64:-}" ] && [ -n "${PHIRA_PRO_KEYSTORE_PASSWORD:-}" ]    && [ -n "${PHIRA_PRO_KEY_ALIAS:-}" ] && [ -n "${PHIRA_PRO_KEY_PASSWORD:-}" ]; then
+              echo "检测到完整的 PHIRA_PRO_* 签名 Secret，构建并验签签名 Release APK"
+              rm -f "$KEYSTORE"
+              printf '%s' "$PHIRA_PRO_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+              export PHIRA_PRO_KEYSTORE_PATH="$KEYSTORE"
+              python3 scripts/sync_apk_signature.py --keystore "$KEYSTORE"     --alias "$PHIRA_PRO_KEY_ALIAS" --storepass-env PHIRA_PRO_KEYSTORE_PASSWORD
+              python3 scripts/build.py --platform android
+              APK="$(ls phira-android/app/build/outputs/apk/release/app-release*.apk | head -n 1)"
+              "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+              python3 scripts/sync_apk_signature.py --apk "$APK"     --apksigner "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
+              python3 scripts/strip_activation_gate.py --artifact "$APK"
+              mkdir -p /tmp/build/dist/android
+              cp "$APK" /tmp/build/dist/android/
+              echo "签名 APK 已生成：$APK"
+            else
+              echo "警告：未配置完整的 PHIRA_PRO_KEYSTORE_BASE64 / PHIRA_PRO_KEYSTORE_PASSWORD / PHIRA_PRO_KEY_ALIAS / PHIRA_PRO_KEY_PASSWORD 签名 Secret。"
+              echo "警告：跳过签名 Release APK，仅执行 cargo ndk 原生库编译验证（本次不产出 APK）。"
+              cargo ndk -t arm64-v8a build --release --locked -p phira
+            fi
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+
+  # 页面手动触发（web_trigger）：与构建池相同的无 vscode 形态
+
+  web_trigger_build:
+    - name: linux-regression-arm64-web
+      runner:
+        cpus: 16
+        tags: cnb:arch:arm64:v8
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
+              openjdk-21-jdk-headless
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            python3 scripts/version.py check
+            python3 -m unittest discover -s scripts/tests -v
+            python3 scripts/strip_activation_gate.py --check
+            python3 scripts/verify_android_multitouch.py
+            python3 scripts/verify_android_refresh_rate.py
+            cargo test --locked -p prpr --no-default-features --lib
+            cargo test --locked -p phira --no-default-features --lib
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  web_trigger_build_desktop_x86:
+    - name: linux-desktop-x86-web
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            python3 scripts/build.py --platform linux --package --output /tmp/build/dist/linux
+            found=0
+            for package in /tmp/build/dist/linux/*.zip; do
+              if [ ! -f "$package" ]; then continue; fi
+              found=1
+              python3 scripts/strip_activation_gate.py --artifact "$package"
+            done
+            if [ "$found" -ne 1 ]; then
+              echo "未找到 Linux Desktop ZIP 产物" >&2
+              exit 1
+            fi
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  web_trigger_build_android_x86:
+    - name: android-apk-x86-web
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      docker:
+        image: ubuntu:24.04
+      env:
+        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_TARGET_DIR: /tmp/build/target
+        PRPR_AVC_LIBS: /tmp/build/prpr-avc-static-lib
+        GRADLE_USER_HOME: /tmp/build/gradle
+        ANDROID_SDK_ROOT: /tmp/build/android-sdk
+        ANDROID_HOME: /tmp/build/android-sdk
+        TMPDIR: /tmp/build/tmp
+        CARGO_TERM_COLOR: never
+        RUST_BACKTRACE: "1"
+        ANDROID_NDK_HOME: /tmp/build/android-sdk/ndk/27.2.12479018
+        PHIRA_FFMPEG_BUILD_DIR: /tmp/build/android-ffmpeg
+        CARGO_NDK_PLATFORM: "26"
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp /tmp/build/cargo /tmp/build/rustup /tmp/build/target \
+              /tmp/build/prpr-avc-static-lib /tmp/build/gradle /tmp/build/android-sdk /tmp/build/dist
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
+              nasm yasm unzip zip bzip2 xz-utils openjdk-21-jdk-headless
+            SDK_ROOT="${ANDROID_SDK_ROOT:-/tmp/build/android-sdk}"
+            CMDLINE_DIR=/tmp/build/android-cmdline-tools
+            rm -rf "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
+            mkdir -p "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
+            curl -fsSL --retry 3 -o /tmp/build/android-cmdline-tools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+            unzip -q /tmp/build/android-cmdline-tools.zip -d "$CMDLINE_DIR"
+            mv "$CMDLINE_DIR/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+              "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.2.12479018"
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            if [ ! -x /tmp/build/cargo/bin/rustup ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain none
+            fi
+            rustup toolchain install
+            rustc --version
+            cargo --version
+            rustup target add aarch64-linux-android
+            cargo install cargo-ndk --locked
+            python3 scripts/version.py check
+            python3 scripts/strip_activation_gate.py --check
+            python3 scripts/verify_android_multitouch.py
+            python3 scripts/verify_android_refresh_rate.py
+            chmod +x phira-android/gradlew
+            # Gradle 的 cargoNdkBuild 任务固定从 ${repoRoot}/target/<triple>/release 复制
+            # libphira.so；用指向 /tmp/build/target 的符号链接同时满足两点：
+            # CARGO_TARGET_DIR 仍在工作区外（防 git-backup 膨胀），Gradle 也能找到 cargo 产物。
+            mkdir -p /tmp/build/target
+            rm -rf target
+            ln -s /tmp/build/target target
+            # 四个 PHIRA_PRO_* 签名参数需在 CNB 侧配置（密钥仓库 imports 或仓库环境变量）后注入；
+            # 未配置时下面的分支只做 cargo ndk 原生库编译验证，绝不读取工作区里的密钥文件。
+            KEYSTORE=/tmp/build/keystore.jks
+            cleanup_keystore() {
+              if [ -f "$KEYSTORE" ]; then
+                shred -u "$KEYSTORE" 2>/dev/null || rm -f "$KEYSTORE"
+              fi
+            }
+            trap cleanup_keystore EXIT
+            if [ -n "${PHIRA_PRO_KEYSTORE_BASE64:-}" ] && [ -n "${PHIRA_PRO_KEYSTORE_PASSWORD:-}" ]    && [ -n "${PHIRA_PRO_KEY_ALIAS:-}" ] && [ -n "${PHIRA_PRO_KEY_PASSWORD:-}" ]; then
+              echo "检测到完整的 PHIRA_PRO_* 签名 Secret，构建并验签签名 Release APK"
+              rm -f "$KEYSTORE"
+              printf '%s' "$PHIRA_PRO_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+              export PHIRA_PRO_KEYSTORE_PATH="$KEYSTORE"
+              python3 scripts/sync_apk_signature.py --keystore "$KEYSTORE"     --alias "$PHIRA_PRO_KEY_ALIAS" --storepass-env PHIRA_PRO_KEYSTORE_PASSWORD
+              python3 scripts/build.py --platform android
+              APK="$(ls phira-android/app/build/outputs/apk/release/app-release*.apk | head -n 1)"
+              "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+              python3 scripts/sync_apk_signature.py --apk "$APK"     --apksigner "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
+              python3 scripts/strip_activation_gate.py --artifact "$APK"
+              mkdir -p /tmp/build/dist/android
+              cp "$APK" /tmp/build/dist/android/
+              echo "签名 APK 已生成：$APK"
+            else
+              echo "警告：未配置完整的 PHIRA_PRO_KEYSTORE_BASE64 / PHIRA_PRO_KEYSTORE_PASSWORD / PHIRA_PRO_KEY_ALIAS / PHIRA_PRO_KEY_PASSWORD 签名 Secret。"
+              echo "警告：跳过签名 Release APK，仅执行 cargo ndk 原生库编译验证（本次不产出 APK）。"
+              cargo ndk -t arm64-v8a build --release --locked -p phira
+            fi
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            mkdir -p /tmp/build/tmp
+            # 任务容器彼此隔离：本地 hygiene 容器自带 git 即可，不依赖上一 stage 的安装。
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git checkout -- .
+            git clean -fd
+            # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
+            # target 符号链接），确保 /workspace 物理上也干净。
+            git clean -fdX
+            rm -rf target
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
