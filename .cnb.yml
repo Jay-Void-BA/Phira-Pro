@@ -20,6 +20,33 @@
 # 防 git-backup 膨胀：CARGO_HOME / RUSTUP_HOME / CARGO_TARGET_DIR / PRPR_AVC_LIBS /
 # GRADLE_USER_HOME / ANDROID_SDK_ROOT / ANDROID_HOME / TMPDIR 全部指向 /tmp/build；
 # 工作区内的临时生成物由最后的 stage-workspace-hygiene 统一清理（git checkout + git clean）。
+#
+# tzdata 预配置（Ubuntu 24.04 极简镜像 + CNB 的 /etc/localtime bind-mount）：
+#   CNB 运行时会用 bind-mount 把宿主机 /etc/localtime 挂进容器，而 ubuntu:24.04 未预装
+#   tzdata。任何间接依赖 tzdata 的包（apt-get install python3 → tzdata）安装时，
+#   tzdata.postinst 在 configure 阶段会执行：
+#     ln -nsf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime.dpkg-new
+#     mv -f /etc/localtime.dpkg-new /etc/localtime
+#   由于 /etc/localtime 已是挂载点，rename(2) 必然返回 EBUSY，实测报错：
+#     mv: cannot move '/etc/localtime.dpkg-new' to '/etc/localtime': Device or resource busy
+#     dpkg: error processing package tzdata (--configure): exit status 1
+#   并连带使整条 apt-get install 失败（python3 装不上，后续所有 stage 全部崩）。
+#   tzdata 的 .deb 只含 /usr/share/zoneinfo/* 与文档，不含 /etc/localtime（该文件由
+#   postinst 自己创建），且打包内没有 preinst（debian/ 下维护者脚本只有
+#   tzdata.config / tzdata.postinst / tzdata.postrm），因此 dpkg --unpack 不会执行任何
+#   会碰 /etc/localtime 的维护者脚本——真实失败的报错也确实落在 --configure 阶段，
+#   而不是 "Unpacking tzdata" 阶段。所以每个执行 apt-get install 的 stage 都在 install
+#   之前做一次"预配置"：dpkg --unpack 先把 zoneinfo 落盘 → 把 postinst 替换为 no-op
+#   （跳过会 EBUSY 的 mv）→ dpkg --configure 让 tzdata 进入 installed 状态，apt 随后
+#   认为依赖已满足。
+#   时区本身不改：/etc/localtime 由 CNB 的 bind-mount 提供，保持与宿主机一致。
+#   守卫条件保证：tzdata 已安装（未来基础镜像自带）或未 bind-mount /etc/localtime 时，
+#   该小节整体跳过，交回 apt 的正常流程。
+#   注意：本文件禁止引入 apt-get upgrade / dist-upgrade —— 升级会重新装入 tzdata 的真实
+#   postinst，并在 configure 阶段再次触发同一个 EBUSY。
+#
+# 所有 script: 均以 POSIX /bin/sh 解释（CNB 使用 sh，不保证 bash），因此脚本内不得出现
+# set -o pipefail / [[ ]] / local / source / 数组 等 bashism，仅使用 set -eu 与 POSIX 语法。
 "**":
 
   # 1600h 开发池：Linux 核心回归单测与校验套件（ARM64 优先，16 核）
@@ -53,10 +80,27 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
               openjdk-21-jdk-headless
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             export PATH="/tmp/build/cargo/bin:$PATH"
             if [ ! -x /tmp/build/cargo/bin/rustup ]; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
@@ -80,8 +124,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -124,10 +184,27 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
               openjdk-21-jdk-headless
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             export PATH="/tmp/build/cargo/bin:$PATH"
             if [ ! -x /tmp/build/cargo/bin/rustup ]; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
@@ -151,8 +228,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -200,9 +293,26 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             export PATH="/tmp/build/cargo/bin:$PATH"
             if [ ! -x /tmp/build/cargo/bin/rustup ]; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
@@ -230,8 +340,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -277,9 +403,26 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             export PATH="/tmp/build/cargo/bin:$PATH"
             if [ ! -x /tmp/build/cargo/bin/rustup ]; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
@@ -307,8 +450,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -359,9 +518,26 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               nasm yasm unzip zip bzip2 xz-utils openjdk-21-jdk-headless
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             SDK_ROOT="${ANDROID_SDK_ROOT:-/tmp/build/android-sdk}"
             CMDLINE_DIR=/tmp/build/android-cmdline-tools
             rm -rf "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
@@ -431,8 +607,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -481,9 +673,26 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               nasm yasm unzip zip bzip2 xz-utils openjdk-21-jdk-headless
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             SDK_ROOT="${ANDROID_SDK_ROOT:-/tmp/build/android-sdk}"
             CMDLINE_DIR=/tmp/build/android-cmdline-tools
             rm -rf "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
@@ -553,8 +762,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -597,10 +822,27 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev \
               openjdk-21-jdk-headless
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             export PATH="/tmp/build/cargo/bin:$PATH"
             if [ ! -x /tmp/build/cargo/bin/rustup ]; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
@@ -624,8 +866,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -665,9 +923,26 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               libasound2-dev libx11-dev libxi-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev zlib1g-dev
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             export PATH="/tmp/build/cargo/bin:$PATH"
             if [ ! -x /tmp/build/cargo/bin/rustup ]; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/build/rustup-init.sh
@@ -695,8 +970,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
@@ -739,9 +1030,26 @@
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
 
+            # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
+
             apt-get install -y --no-install-recommends \
               ca-certificates curl git python3 build-essential pkg-config cmake ninja-build \
               nasm yasm unzip zip bzip2 xz-utils openjdk-21-jdk-headless
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             SDK_ROOT="${ANDROID_SDK_ROOT:-/tmp/build/android-sdk}"
             CMDLINE_DIR=/tmp/build/android-cmdline-tools
             rm -rf "$CMDLINE_DIR" "$SDK_ROOT/cmdline-tools"
@@ -811,8 +1119,24 @@
             if ! command -v git >/dev/null 2>&1; then
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
+              # tzdata bind-mount EBUSY 预处理（根因与原理见文件头注释）
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends git
             fi
+            # CNB 把 /workspace 以 bind-mount 提供，容器内运行用户不保证是属主，
+            # 显式登记 safe.directory，避免 git 因 "dubious ownership" 直接失败。
+            export HOME="${HOME:-/root}"
+            git config --global --add safe.directory /workspace || true
             git checkout -- .
             git clean -fd
             # 再清掉被 .gitignore 忽略的构建产物（如 assets/rpen-editor、Gradle build 目录、
