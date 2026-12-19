@@ -1,12 +1,11 @@
 name: Build Android APK
 
+# 日常 Linux 回归已改由 cnb-first-dispatch.yml 以 CNB 优先调度；Android APK 正式
+# 发布由 release.yml 通过 android.yml 处理。本工作流仅保留手动触发与供其他 workflow
+# 回退调用，不再随 push 直接消耗 GitHub Actions 的 ubuntu 构建时长。
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

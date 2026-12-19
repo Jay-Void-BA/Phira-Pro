@@ -11,8 +11,18 @@ name: CNB-first Dispatch (Linux)
 #   * iOS Unsigned IPA —— 依赖 Xcode / iphoneos SDK / PlistBuddy，见 .github/workflows/ios.yml
 #   * Release 资产汇总 —— 见 .github/workflows/release.yml
 #
-# 仅使用 workflow_dispatch，避免与 main.yml 的 push 构建双跑。
+# 触发策略：
+#   * push / pull_request：自动走 Linux 快速回归（regression-arm64），由 CNB 1600h
+#     开发池优先执行；CNB 不可用/额度不足/门控关闭时自动回退 GitHub Actions 兜底。
+#   * workflow_dispatch：手动选择具体 Linux 目标（regression-arm64 / linux-desktop-x86 /
+#     android-apk-x86），同样 CNB 优先、GitHub 兜底。
+#   * main.yml 已移除 push 触发，避免每次 push 双跑；Windows/macOS/iOS/Release 专属
+#     workflow 仍保留在 GitHub Actions 原生执行。
 on:
+  push:
+    branches:
+      - '**'
+  pull_request:
   workflow_dispatch:
     inputs:
       target:
@@ -29,15 +39,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: cnb-first-dispatch-${{ github.event.inputs.target }}
+  group: cnb-first-dispatch-${{ github.event_name }}-${{ github.ref }}-${{ inputs.target || 'regression-arm64' }}
   cancel-in-progress: false
 
 jobs:
   cnb-dispatch:
-    name: CNB dispatch (${{ inputs.target }})
+    name: CNB dispatch (${{ github.event_name == 'workflow_dispatch' && inputs.target || 'regression-arm64' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     outputs:
+      effective_target: ${{ steps.events.outputs.effective_target }}
       executed_on: ${{ steps.dispatch.outputs.executed_on }}
       cnb_sn: ${{ steps.dispatch.outputs.cnb_sn }}
       cnb_status: ${{ steps.dispatch.outputs.cnb_status }}
@@ -46,14 +57,92 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # pin HEAD to the exact 40-char commit that CNB_TARGET_SHA dispatches:
+          # PR HEAD (not the synthetic merge commit) / the triggering commit otherwise.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      # 先把手动/日常触发的目标 ref 同步到 CNB，保证 CNB 上存在同一提交可用于
+      # build/start 的 branch/sha 固定。仅门控开启、Token 存在且非 fork PR 时执行；
+      # 推送强制带 -o ci.skip，不会触发 CNB 流水线。失败不中断 job，交给下一步
+      # 由 cnb-dispatch.sh 安全回退 Tier 3。
+      - name: Sync target ref to CNB (-o ci.skip)
+        id: cnb_sync
+        # 预期内的失败在脚本里显式转成 sync_ok=false；这里兜住 mktemp/chmod 等
+        # 意外失败，确保 job 不中断、下一步仍能安全回退 Tier 3。
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_TRIGGER_ENABLED: ${{ vars.CNB_TRIGGER_ENABLED || 'false' }}
+          CNB_REMOTE: https://cnb.cool/sladjkhfjklashfas/Phira-Pro.git
+          TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "${CNB_TRIGGER_ENABLED:-false}" != "true" ]; then
+            echo "::notice title=CNB sync skipped::CNB_TRIGGER_ENABLED 未设为 true，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=trigger_gate_disabled" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::notice title=CNB sync skipped::未配置 secrets.CNB_TOKEN，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=missing_cnb_token" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${IS_FORK_PR:-false}" = "true" ]; then
+            echo "::notice title=CNB sync skipped::fork PR 不向 CNB 推送，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=fork_pr" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${TARGET_BRANCH:-}" ]; then
+            echo "::warning title=CNB sync failed::无法确定目标分支，跳过 CNB ref 同步。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=missing_target_branch" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 临时 askpass：文件里只有脚本，Token 从环境变量读取，不落盘、不回显。
+          askpass="$(mktemp "${RUNNER_TEMP:-/tmp}/cnb-askpass.XXXXXX")"
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          {
+            printf '%s\n' '#!/bin/sh'
+            printf '%s\n' 'case "$1" in'
+            printf '%s\n' '  *Username*) printf "%s\n" "cnb" ;;'
+            printf '%s\n' '  *Password*) printf "%s\n" "$CNB_TOKEN" ;;'
+            printf '%s\n' 'esac'
+          } >"$askpass"
+          chmod 700 "$askpass"
+          export GIT_ASKPASS="$askpass"
+          export GIT_TERMINAL_PROMPT=0
+
+          if git push --force -o ci.skip "$CNB_REMOTE" "HEAD:refs/heads/${TARGET_BRANCH}"; then
+            echo "sync_ok=true" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=synced" >> "$GITHUB_OUTPUT"
+            echo "CNB ref 同步完成：HEAD -> refs/heads/${TARGET_BRANCH}"
+          else
+            echo "::warning title=CNB sync failed::向 CNB 推送目标分支失败，下一步将安全回退 Tier 3。"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            echo "sync_reason=push_failed" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Map target to CNB events
         id: events
         env:
-          TARGET: ${{ inputs.target }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TARGET="${INPUT_TARGET:-regression-arm64}"
+          else
+            TARGET="regression-arm64"
+          fi
           # expected_stages 与 .cnb.yml 保持一致：stage-build-and-verify + stage-workspace-hygiene = 2。
           case "$TARGET" in
             regression-arm64)
@@ -76,6 +165,8 @@ jobs:
               exit 1
               ;;
           esac
+          # 先校验再输出，避免未知 target 或换行注入污染 job output。
+          echo "effective_target=${TARGET}" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch with tiered fallback
         id: dispatch
@@ -84,10 +175,36 @@ jobs:
           CNB_TRIGGER_ENABLED: ${{ vars.CNB_TRIGGER_ENABLED || 'false' }}
           CNB_DEVPOOL_EVENT: ${{ steps.events.outputs.devpool_event }}
           CNB_CIPOOL_EVENT: ${{ steps.events.outputs.cipool_event }}
-          CNB_TARGET_BRANCH: ${{ github.ref_name }}
-          CNB_TARGET_SHA: ${{ github.sha }}
+          CNB_TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          CNB_TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CNB_EXPECTED_STAGES: ${{ steps.events.outputs.expected_stages }}
-        run: bash .github/scripts/cnb-dispatch.sh
+          CNB_SYNC_OK: ${{ steps.cnb_sync.outputs.sync_ok }}
+          CNB_SYNC_REASON: ${{ steps.cnb_sync.outputs.sync_reason }}
+        run: |
+          set -euo pipefail
+          if [ "${CNB_SYNC_OK:-false}" != "true" ]; then
+            echo "::warning title=CNB fallback::CNB ref 同步未成功（${CNB_SYNC_REASON:-unknown}），安全回退 GitHub Actions Tier 3。"
+            {
+              echo "executed_on=fallback_github"
+              echo "cnb_sn="
+              echo "cnb_status=not_started"
+              echo "fallback_reason=${CNB_SYNC_REASON:-cnb_sync_failed}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash .github/scripts/cnb-dispatch.sh
+
+      # 极端边界：CNB 构建已启动、但状态 API 连续失败导致脚本回退 fallback_github。
+      # 此时若再跑 GitHub 兜底就是双跑，因此显式失败本 job（依赖它的 fallback-*
+      # 会因 needs 失败而跳过），宁可报错也不双跑。
+      - name: Block GitHub fallback after a CNB build started
+        if: ${{ steps.dispatch.outputs.executed_on == 'fallback_github' && steps.dispatch.outputs.cnb_sn != '' }}
+        env:
+          CNB_SN: ${{ steps.dispatch.outputs.cnb_sn }}
+        run: |
+          echo "CNB build sn=${CNB_SN} 已启动但状态无法确认；拒绝再跑 GitHub 兜底以严格避免双跑。"
+          echo "::error title=Double-run blocked::A CNB build started but its status is unknown; refusing GitHub fallback to avoid a double run."
+          exit 1
 
   # ---------------------------------------------------------------------------
   # Tier 3 兜底：三个 job 严格互斥，只在对应 target 且 CNB 回退时执行。
@@ -96,7 +213,7 @@ jobs:
   fallback-regression-arm64:
     name: Fallback regression (GitHub Actions)
     needs: cnb-dispatch
-    if: ${{ inputs.target == 'regression-arm64' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    if: ${{ needs.cnb-dispatch.outputs.effective_target == 'regression-arm64' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -137,7 +254,7 @@ jobs:
   fallback-linux-desktop-x86:
     name: Fallback Linux desktop (GitHub Actions)
     needs: cnb-dispatch
-    if: ${{ inputs.target == 'linux-desktop-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    if: ${{ needs.cnb-dispatch.outputs.effective_target == 'linux-desktop-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -188,7 +305,7 @@ jobs:
   fallback-android-apk-x86:
     name: Fallback Android APK (GitHub Actions)
     needs: cnb-dispatch
-    if: ${{ inputs.target == 'android-apk-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    if: ${{ needs.cnb-dispatch.outputs.effective_target == 'android-apk-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
